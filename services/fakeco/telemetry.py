@@ -1,16 +1,17 @@
 """OpenTelemetry setup: traces and logs over OTLP/HTTP to the collector. See exporting() for when it exports.
 No metrics: the traces have every request, and the collector sends the pod and container metrics (k8s/collector.yaml)."""
-import logging, os
+import asyncio, contextlib, logging, os
 
 from opentelemetry import trace
 from opentelemetry._logs import get_logger_provider, set_logger_provider
 from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
 from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
 from opentelemetry.sdk.resources import Resource
-from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace import SpanProcessor, TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor, SpanExporter
+from opentelemetry.trace import SpanKind
 
-from . import config
+from . import config, http
 
 _done = False
 _version = config.VERSION   # the service.version of everything that leaves this process from now on; a release flag change sets a new one (api.change_marker)
@@ -46,6 +47,19 @@ class VersionStamp(SpanExporter):
         return self.inner.force_flush(timeout_millis)
 
 
+class CustomerStamp(SpanProcessor):
+    """Puts app.customer.id and app.customer.name on every span that starts while this process works for a customer: a request with the
+    x-customer-id header (app._CustomerContext), a signed-in customer (api.need), or a queue handler that sets http.customer. So every span of a
+    conversation names its customer, the agent, model, tool, HTTP client and database spans too, not only the server spans. A span that already
+    names a customer keeps it."""
+    def on_start(self, span, parent_context=None):
+        who = http.customer.get()
+        if not who or not who.get("customer_id") or "app.customer.id" in span.attributes:
+            return
+        from . import customers   # here, not at the top: customers imports db, which imports this module
+        span.set_attributes(customers.known(who["customer_id"]))
+
+
 def exporting():
     """Export only when an endpoint is set, and on one machine (FAKECO_LOCAL=1) only when FAKECO_EXPORT=1 too: a developer's shell may carry an
     OTEL_EXPORTER_OTLP_ENDPOINT that is not meant for this system."""
@@ -74,6 +88,7 @@ def init(service):
         return
     _done = True
     tp = TracerProvider(resource=resource(service))
+    tp.add_span_processor(CustomerStamp())
     if exporting():
         from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
         tp.add_span_processor(BatchSpanProcessor(VersionStamp(OTLPSpanExporter()), schedule_delay_millis=2000))
@@ -92,6 +107,22 @@ def init(service):
 
 def tracer():
     return trace.get_tracer("fakeco")
+
+
+@contextlib.contextmanager
+def span(name, kind=SpanKind.INTERNAL, attributes=None):
+    """A span of this process, current while the block runs, that says how it failed. When an exception leaves the block, the span gets error.type
+    (the exception's error_type when it has one, as model.ModelError does, else its class name) and an error status, and the exception goes on.
+    A block that is cancelled (its caller stopped waiting) fails with CancelledError."""
+    with tracer().start_as_current_span(name, kind=kind, attributes=attributes, record_exception=False, set_status_on_exception=False) as sp:
+        try:
+            yield sp
+        except asyncio.CancelledError:
+            fail(sp, "CancelledError", "cancelled before it finished")
+            raise
+        except Exception as e:
+            fail(sp, getattr(e, "error_type", None) or type(e).__name__, str(e))
+            raise
 
 
 def logger(name):
